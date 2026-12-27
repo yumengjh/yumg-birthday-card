@@ -1,14 +1,13 @@
 import * as T from "three";
-import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
 import {
 	PAGE_W as W,
 	PAGE_H as H,
 	THICK,
-	clamp,
+	GAP,
 	fitDistance,
 	pose,
+	type State,
 } from "./physics";
-export type State = { x: number; y: number; fold: number };
 export type CardScene = { draw: (s: State) => void; dispose: () => void };
 function softbox(
 	x: number,
@@ -19,10 +18,8 @@ function softbox(
 	h: number,
 ) {
 	const dx = Math.min(Math.abs(x - cx), 1 - Math.abs(x - cx));
-	return Math.exp(-Math.pow(dx / w, 6) - Math.pow((y - cy) / h, 6));
+	return Math.exp(-Math.pow(dx / w, 4) - Math.pow((y - cy) / h, 4));
 }
-// Linear HDR studio panorama. The white softboxes, dark flags and warm bounce
-// are reflected by the real surface normals, rather than painted onto the edge.
 function studioMap() {
 	const w = 256,
 		h = 128,
@@ -32,16 +29,17 @@ function studioMap() {
 			const x = i / w,
 				y = j / h,
 				k = (j * w + i) * 4;
-			const cool =
-				softbox(x, y, 0.17, 0.57, 0.043, 0.26) * 7 +
-				softbox(x, y, 0.69, 0.69, 0.08, 0.15) * 3.6;
+			const light =
+				softbox(x, y, 0.19, 0.57, 0.075, 0.18) * 5.7 +
+				softbox(x, y, 0.74, 0.42, 0.028, 0.25) * 7.5 +
+				softbox(x, y, 0.63, 0.78, 0.09, 0.1) * 2.3;
 			const warm =
-				softbox(x, y, 0.938, 0.44, 0.024, 0.28) * 8 +
-				softbox(x, y, 0.44, 0.3, 0.06, 0.22) * 2.2;
-			const v = 0.085 + 0.22 * (1 - y) + 0.06 * Math.cos(x * 6.28);
-			a[k] = v + cool * 0.94 + warm;
-			a[k + 1] = v * 0.94 + cool * 0.98 + warm * 0.67;
-			a[k + 2] = v * 0.91 + cool + warm * 0.37;
+				softbox(x, y, 0.4, 0.4, 0.11, 0.19) * 1.7 +
+				softbox(x, y, 0.95, 0.65, 0.065, 0.29) * 5.1;
+			const v = 0.12 + 0.22 * (1 - y) + 0.04 * Math.cos(x * 6.28);
+			a[k] = v + light + warm;
+			a[k + 1] = v * 0.99 + light * 0.97 + warm * 0.67;
+			a[k + 2] = v * 0.97 + light * 0.83 + warm * 0.35;
 			a[k + 3] = 1;
 		}
 	const tex = new T.DataTexture(a, w, h, T.RGBAFormat, T.FloatType);
@@ -49,81 +47,184 @@ function studioMap() {
 	tex.needsUpdate = true;
 	return tex;
 }
-// A rolled foil lip is not a flat frame. Each strip has a convex cross-section
-// and very shallow lengthwise buckling so the studio strip light travels in patches.
-function foilLip() {
-	const g = new T.BufferGeometry(),
-		xyz: number[] = [],
-		uv: number[] = [],
-		indices: number[] = [];
-	const corners = [
-		[-1, -1],
-		[1, -1],
-		[1, 1],
-		[-1, 1],
+function fiberMap() {
+	const size = 384,
+		data = new Uint8Array(size * size * 4);
+	let seed = 72613;
+	const rand = () =>
+		(seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
+	const values = new Float32Array(size * size);
+	for (let i = 0; i < values.length; i++) values[i] = 126 + 17 * (rand() - 0.5);
+	for (let a = 0; a < 14000; a++) {
+		const x0 = rand() * size,
+			y0 = rand() * size,
+			theta = rand() * 6.283,
+			len = 2 + rand() * 10,
+			v = (rand() - 0.5) * 35;
+		for (let j = 0; j < len; j++) {
+			const x = (Math.round(x0 + Math.cos(theta) * j) + size) % size,
+				y = (Math.round(y0 + Math.sin(theta) * j) + size) % size;
+			values[y * size + x] += v * Math.sin((Math.PI * j) / len);
+		}
+	}
+	for (let i = 0; i < values.length; i++) {
+		const c = Math.round(Math.max(0, Math.min(255, values[i])));
+		data.set([c, c, c, 255], i * 4);
+	}
+	const t = new T.DataTexture(data, size, size);
+	t.wrapS = t.wrapT = T.RepeatWrapping;
+	t.repeat.set(2.5, 3.4);
+	t.magFilter = T.LinearFilter;
+	t.minFilter = T.LinearMipmapLinearFilter;
+	t.generateMipmaps = true;
+	t.needsUpdate = true;
+	return t;
+}
+function warp(side: number, x: number, y: number) {
+	const u = x / W + 0.5,
+		v = y / H + 0.5,
+		d = side === 1 ? u : 1 - u;
+	return (
+		0.009 * Math.sin(Math.PI * u) * Math.sin(Math.PI * v) +
+		0.0031 *
+			Math.sin(17 * u + 5 * v) *
+			Math.sin(9 * v + 3 * u) *
+			Math.sin(Math.PI * d) +
+		0.0055 *
+			(1 - Math.exp(-d * 7)) *
+			Math.pow(Math.abs(y / (H / 2)), 3) *
+			Math.sin(9 * u + side)
+	);
+}
+function corner(x: number, y: number): [number, number] {
+	const r = 0.007,
+		mx = W / 2 - r,
+		my = H / 2 - r,
+		dx = Math.max(0, Math.abs(x) - mx),
+		dy = Math.max(0, Math.abs(y) - my);
+	const l = Math.hypot(dx, dy);
+	if (l <= r) return [x, y];
+	return [
+		Math.sign(x) * (mx + (dx * r) / l),
+		Math.sign(y) * (my + (dy * r) / l),
 	];
+}
+function face(side: number, front: boolean) {
+	const g = new T.PlaneGeometry(W, H, 56, 72),
+		p = g.attributes.position,
+		uv = g.attributes.uv,
+		c: number[] = [];
+	for (let i = 0; i < p.count; i++) {
+		const [x, y] = corner(p.getX(i), p.getY(i)),
+			d = side === 1 ? x / W + 0.5 : 0.5 - x / W;
+		p.setXYZ(i, x, y, warp(side, x, y) + (front ? 1 : -1) * THICK * 0.5);
+		if (!front) uv.setX(i, 1 - uv.getX(i));
+		const s =
+			1 -
+			(front ? 0.23 : 0.1) * Math.exp(-Math.max(0, d) * 85) -
+			0.055 * Math.exp(-Math.max(0, d) * 16);
+		c.push(s, s, s);
+	}
+	if (!front && g.index) {
+		for (let i = 0; i < g.index.count; i += 3) {
+			const b = g.index.getX(i + 1);
+			g.index.setX(i + 1, g.index.getX(i + 2));
+			g.index.setX(i + 2, b);
+		}
+	}
+	g.setAttribute("color", new T.Float32BufferAttribute(c, 3));
+	g.computeVertexNormals();
+	return g;
+}
+function edgeGeometry(side: number) {
+	const positions: number[] = [],
+		uv: number[] = [],
+		idx: number[] = [],
+		corners = [
+			[-1, -1],
+			[1, -1],
+			[1, 1],
+			[-1, 1],
+		];
 	for (let e = 0; e < 4; e++) {
-		const start = corners[e],
-			end = corners[(e + 1) % 4],
-			steps = e % 2 ? 72 : 56,
-			base = xyz.length / 3,
-			lanes = 8;
+		const [sx, sy] = corners[e],
+			[ex, ey] = corners[(e + 1) % 4],
+			base = positions.length / 3,
+			steps = e % 2 ? 96 : 76;
+		for (let i = 0; i <= steps; i++) {
+			const t = i / steps,
+				[x, y] = corner(
+					((sx + (ex - sx) * t) * W) / 2,
+					((sy + (ey - sy) * t) * H) / 2,
+				),
+				z = warp(side, x, y);
+			positions.push(x, y, z - THICK / 2, x, y, z + THICK / 2);
+			uv.push(t, 0, t, 1);
+			if (i < steps) {
+				const a = base + i * 2;
+				idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
+			}
+		}
+	}
+	const g = new T.BufferGeometry();
+	g.setAttribute("position", new T.Float32BufferAttribute(positions, 3));
+	g.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
+	g.setIndex(idx);
+	g.computeVertexNormals();
+	return g;
+}
+// Foil tape follows the same surface instead of replacing the paper core. Its
+// tiny height variation is a laminated film wrinkle, not a solid metal bevel.
+function foilTape(side: number, front: boolean) {
+	const pos: number[] = [],
+		uv: number[] = [],
+		cols: number[] = [],
+		idx: number[] = [],
+		corners = [
+			[-1, -1],
+			[1, -1],
+			[1, 1],
+			[-1, 1],
+		];
+	for (let e = 0; e < 4; e++) {
+		// Keep the scored hinge exposed and flexible.
+		if ((side < 0 && e === 1) || (side > 0 && e === 3)) continue;
+		const [sx, sy] = corners[e],
+			[ex, ey] = corners[(e + 1) % 4],
+			base = pos.length / 3,
+			steps = e % 2 ? 144 : 120,
+			lanes = 7;
 		for (let i = 0; i <= steps; i++)
 			for (let j = 0; j <= lanes; j++) {
 				const u = i / steps,
 					t = j / lanes,
-					wave = Math.sin(Math.PI * u),
-					inset = 0.009 + 0.044 * t;
-				const x = (start[0] * (1 - u) + end[0] * u) * (W / 2 - inset),
-					y = (start[1] * (1 - u) + end[1] * u) * (H / 2 - inset);
-				const roll = Math.sin(Math.PI * t),
-					wrinkle =
-						wave *
-						(0.0022 * Math.sin(28 * u + e * 1.7) +
-							0.0014 * Math.sin(91 * u + e));
-				xyz.push(
-					x,
-					y,
-					THICK / 2 +
-						0.0015 +
-						roll * (0.014 + wrinkle) +
-						wave * 0.0028 * Math.sin(u * 20 + e * 3) * t,
-				);
-				uv.push((x / W + 0.5) * 1.5, (y / H + 0.5) * 1.5);
+					w = Math.sin(Math.PI * u);
+				const margin = 0.014 + 0.0015 * Math.sin(23 * u + e) + 0.032 * t;
+				const x = (sx + (ex - sx) * u) * (W / 2 - margin),
+					y = (sy + (ey - sy) * u) * (H / 2 - margin),
+					z = warp(side, x, y);
+				const wr =
+					0.00027 * Math.sin(Math.PI * t) * Math.sin(73 * u + e * 1.3) +
+					0.00074 * w * Math.sin(18 * u + t * 3 + e);
+				pos.push(x, y, z + (front ? 1 : -1) * (THICK * 0.5 + 0.0024 + wr));
+				uv.push(u * 7, t);
+				const c = 0.95 + 0.045 * Math.sin(u * 19 + t * 2 + e);
+				cols.push(c, c, c);
 				if (i < steps && j < lanes) {
 					const a = base + i * (lanes + 1) + j,
 						b = a + lanes + 1;
-					indices.push(a, b, a + 1, a + 1, b, b + 1);
+					if (front) idx.push(a, b, a + 1, a + 1, b, b + 1);
+					else idx.push(a, a + 1, b, a + 1, b + 1, b);
 				}
 			}
 	}
-	g.setAttribute("position", new T.Float32BufferAttribute(xyz, 3));
+	const g = new T.BufferGeometry();
+	g.setAttribute("position", new T.Float32BufferAttribute(pos, 3));
 	g.setAttribute("uv", new T.Float32BufferAttribute(uv, 2));
-	g.setIndex(indices);
+	g.setAttribute("color", new T.Float32BufferAttribute(cols, 3));
+	g.setIndex(idx);
 	g.computeVertexNormals();
 	return g;
-}
-function noiseTexture() {
-	let seed = 7193;
-	const rand = () =>
-		(seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
-	const d = new Uint8Array(128 * 128 * 4);
-	for (let i = 0; i < 128 * 128; i++) {
-		const x = i % 128,
-			y = Math.floor(i / 128),
-			v =
-				125 +
-				Math.round(
-					30 * (rand() - 0.5) + 14 * Math.sin(x * 0.22 + Math.sin(y * 0.11)),
-				);
-		d.set([v, v, v, 255], i * 4);
-	}
-	const tex = new T.DataTexture(d, 128, 128);
-	tex.wrapS = tex.wrapT = T.RepeatWrapping;
-	tex.repeat.set(4, 5);
-	tex.magFilter = T.LinearFilter;
-	tex.needsUpdate = true;
-	return tex;
 }
 export async function mountScene(
 	canvas: HTMLCanvasElement,
@@ -135,6 +236,8 @@ export async function mountScene(
 		antialias: true,
 		powerPreference: "low-power",
 	});
+	renderer.toneMapping = T.NeutralToneMapping;
+	renderer.toneMappingExposure = 0.92;
 	const geos: T.BufferGeometry[] = [],
 		mats: T.Material[] = [],
 		textures: T.Texture[] = [];
@@ -148,9 +251,11 @@ export async function mountScene(
 	};
 	try {
 		const scene = new T.Scene(),
+			spin = new T.Group(),
 			rig = new T.Group();
-		scene.add(rig);
-		const camera = new T.PerspectiveCamera(30, 1, 0.1, 60);
+		scene.add(spin);
+		spin.add(rig);
+		const camera = new T.PerspectiveCamera(30, 1, 0.1, 80);
 		const hdr = studioMap();
 		textures.push(hdr);
 		const pm = new T.PMREMGenerator(renderer);
@@ -161,18 +266,13 @@ export async function mountScene(
 		}
 		scene.environment = target.texture;
 		renderer.setClearColor(0x000000, 0);
-		const grain = noiseTexture();
-		textures.push(grain);
-		const paths = [
-			"/art/left.webp",
-			"/art/right.webp",
-			"/art/cover.svg",
-			"/art/verso.svg",
-		];
-		const loader = new T.TextureLoader();
+		const fiber = fiberMap();
+		textures.push(fiber);
+		const loader = new T.TextureLoader(),
+			paths = ["left", "right", "cover", "verso"];
 		const loaded = await Promise.allSettled(
-			paths.map(async (p) => {
-				const t = await loader.loadAsync(p);
+			paths.map(async (name) => {
+				const t = await loader.loadAsync("/art/" + name + ".webp");
 				textures.push(t);
 				t.colorSpace = T.SRGBColorSpace;
 				t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
@@ -184,126 +284,99 @@ export async function mountScene(
 		const [left, right, cover, verso] = loaded.map(
 			(r) => (r as PromiseFulfilledResult<T.Texture>).value,
 		);
-		const material = <M extends T.Material>(m: M) => {
+		const mat = <M extends T.Material>(m: M) => {
 			mats.push(m);
 			return m;
 		};
-		const geom = <G extends T.BufferGeometry>(g: G) => {
+		const geo = <G extends T.BufferGeometry>(g: G) => {
 			geos.push(g);
 			return g;
 		};
-		const foil = material(
+		const foil = mat(
 			new T.MeshPhysicalMaterial({
-				color: 0xe19a61,
-				metalness: 0.97,
-				roughness: 0.17,
-				clearcoat: 0.68,
-				clearcoatRoughness: 0.16,
-				envMapIntensity: 1.55,
-				bumpMap: grain,
-				bumpScale: 0.0018,
+				color: 0xffb48c,
+				metalness: 0.82,
+				roughness: 0.22,
+				clearcoat: 0.65,
+				clearcoatRoughness: 0.22,
+				envMapIntensity: 1.26,
+				bumpMap: fiber,
+				bumpScale: 0.00045,
+				vertexColors: true,
 			}),
 		);
-		const edge = material(
+		const edge = mat(
 			new T.MeshStandardMaterial({
-				color: 0xe3d0ad,
-				roughness: 0.84,
-				metalness: 0.03,
+				color: 0xd9bfa4,
+				roughness: 0.99,
+				metalness: 0,
+				bumpMap: fiber,
+				bumpScale: 0.0008,
+				side: T.DoubleSide,
 			}),
 		);
-		const coreGeo = geom(new RoundedBoxGeometry(W, H, THICK, 4, 0.022));
-		const lipGeo = geom(foilLip());
-		const innerGeo = geom(
-			new RoundedBoxGeometry(W - 0.108, H - 0.108, 0.019, 3, 0.009),
-		);
-		const outerGeo = geom(new T.PlaneGeometry(W - 0.12, H - 0.12));
-		function leaf(side: -1 | 1, art: T.Texture, out: T.Texture) {
-			const g = new T.Group();
-			rig.add(g);
-			const mid = side * (W / 2 + 0.007);
-			const core = new T.Mesh(coreGeo, foil);
-			core.position.x = mid;
-			g.add(core);
-			const lip = new T.Mesh(lipGeo, foil);
-			lip.position.x = mid;
-			g.add(lip);
-			const board = new T.Mesh(innerGeo, edge);
-			board.position.set(mid, 0, 0.025);
-			g.add(board);
-			const pw = W - 0.128,
-				ph = H - 0.128,
-				paper = geom(new T.PlaneGeometry(pw, ph, 48, 48));
-			const pos = paper.attributes.position,
-				colors = [];
-			for (let i = 0; i < pos.count; i++) {
-				const x = pos.getX(i),
-					y = pos.getY(i),
-					u = x / pw + 0.5,
-					v = y / ph + 0.5,
-					fromSpine = side === 1 ? u : 1 - u;
-				pos.setZ(
-					i,
-					0.0042 *
-						(Math.sin(u * 15 + Math.sin(v * 11)) * 0.6 +
-							Math.sin(v * 19 + u * 6) * 0.34) +
-						0.004 * Math.sin(u * Math.PI) * Math.sin(v * Math.PI),
+		function leaf(side: number, inside: T.Texture, outside: T.Texture) {
+			const group = new T.Group();
+			rig.add(group);
+			const mid = side * (W / 2 + GAP);
+			const add = (g: T.BufferGeometry, m: T.Material) => {
+				const mesh = new T.Mesh(geo(g), m);
+				mesh.position.x = mid;
+				group.add(mesh);
+				return mesh;
+			};
+			add(edgeGeometry(side), edge);
+			for (const front of [true, false]) {
+				add(
+					face(side, front),
+					mat(
+						new T.MeshStandardMaterial({
+							map: front ? inside : outside,
+							roughness: 0.94,
+							metalness: 0,
+							envMapIntensity: 0.18,
+							bumpMap: fiber,
+							bumpScale: 0.0007,
+							vertexColors: true,
+						}),
+					),
 				);
-				const gutter = 1 - 0.16 * Math.exp(-fromSpine * 27),
-					mottle = 0.996 + 0.004 * Math.sin(x * 21 + y * 13);
-				colors.push(gutter * mottle, gutter * mottle, gutter * mottle);
+				add(foilTape(side, front), foil);
 			}
-			paper.setAttribute("color", new T.Float32BufferAttribute(colors, 3));
-			paper.computeVertexNormals();
-			const pm = material(
-				new T.MeshStandardMaterial({
-					map: art,
-					roughness: 0.85,
-					metalness: 0,
-					envMapIntensity: 0.17,
-					bumpMap: grain,
-					bumpScale: 0.0009,
-					vertexColors: true,
-				}),
-			);
-			const inside = new T.Mesh(paper, pm);
-			inside.position.set(mid, 0, 0.0435);
-			g.add(inside);
-			const back = new T.Mesh(
-				outerGeo,
-				material(
-					new T.MeshStandardMaterial({
-						map: out,
-						metalness: 0.12,
-						roughness: 0.7,
-						envMapIntensity: 0.34,
-					}),
-				),
-			);
-			back.rotation.y = Math.PI;
-			back.position.set(mid, 0, -THICK / 2 - 0.0018);
-			g.add(back);
-			return g;
+			return group;
 		}
 		const a = leaf(-1, left, cover),
 			b = leaf(1, right, verso);
-		const hinge = new T.Mesh(
-			geom(new T.CylinderGeometry(0.022, 0.022, H - 0.014, 20)),
-			foil,
+		// Narrow deformable paper spine bridges the actual two leaf endpoints.
+		const spineGeo = geo(new T.PlaneGeometry(1, H, 12, 72));
+		const spineMaterial = mat(
+			new T.MeshStandardMaterial({
+				color: 0xd6b995,
+				roughness: 0.96,
+				bumpMap: fiber,
+				bumpScale: 0.0008,
+				side: T.DoubleSide,
+				envMapIntensity: 0.12,
+			}),
 		);
-		rig.add(hinge);
-		const hemi = new T.HemisphereLight(0xfff9ef, 0xdddbe0, 1.04);
+		const spine = new T.Mesh(spineGeo, spineMaterial);
+		rig.add(spine);
+		const hemi = new T.HemisphereLight(0xfff9f1, 0xb4b8ba, 0.87);
 		scene.add(hemi);
-		const key = new T.DirectionalLight(0xfff7ef, 0.92);
-		key.position.set(-2.3, 3.5, 5);
+		const key = new T.DirectionalLight(0xfff7ef, 0.96);
+		key.position.set(-3.3, 4.5, 6);
 		scene.add(key);
-		const rim = new T.DirectionalLight(0xffe2bf, 0.48);
-		rim.position.set(4.6, -0.4, 2);
+		const fill = new T.DirectionalLight(0xffe4cf, 0.95);
+		fill.position.set(2, 1, -5);
+		scene.add(fill);
+		const rim = new T.DirectionalLight(0xe4efff, 0.32);
+		rim.position.set(5, -2, 2);
 		scene.add(rim);
 		let lastW = 0,
 			lastH = 0,
 			lastDpr = 0;
 		return {
-			draw({ x, y, fold }) {
+			draw({ orientation, fold }) {
 				const w = canvas.clientWidth,
 					h = canvas.clientHeight;
 				if (!w || !h) return;
@@ -312,7 +385,6 @@ export async function mountScene(
 					renderer.setPixelRatio(dpr);
 					renderer.setSize(w, h, false);
 					camera.aspect = w / h;
-					camera.position.z = fitDistance(w / h);
 					camera.updateProjectionMatrix();
 					lastW = w;
 					lastH = h;
@@ -321,11 +393,36 @@ export async function mountScene(
 				const p = pose(fold);
 				a.rotation.y = p.left;
 				b.rotation.y = p.right;
-				a.position.z = p.lift;
-				rig.rotation.order = "YXZ";
-				rig.rotation.set(0.17 + y, -0.16 + x, -0.075 + x * 0.058);
-				rig.position.set(p.center, 0.015, 0);
-				key.position.x = -2.3 + clamp(x, -1, 1) * 1.7;
+				a.position.set(
+					Math.sin(p.right) * p.lift,
+					0,
+					Math.cos(p.right) * p.lift,
+				);
+				spin.quaternion.set(...orientation);
+				rig.position.set(p.center, 0, 0);
+				const po = spineGeo.attributes.position,
+					uv = spineGeo.attributes.uv;
+				const l = new T.Vector3(-GAP, 0, 0)
+					.applyAxisAngle(T.Object3D.DEFAULT_UP, p.left)
+					.add(a.position);
+				const r = new T.Vector3(GAP, 0, 0).applyAxisAngle(
+					T.Object3D.DEFAULT_UP,
+					p.right,
+				);
+				for (let i = 0; i < po.count; i++) {
+					const u = uv.getX(i),
+						v = uv.getY(i);
+					po.setXYZ(
+						i,
+						l.x + (r.x - l.x) * u - 0.016 * fold * Math.sin(Math.PI * u),
+						(v - 0.5) * H,
+						l.z + (r.z - l.z) * u - 0.002 * Math.sin(Math.PI * u),
+					);
+				}
+				po.needsUpdate = true;
+				spineGeo.computeVertexNormals();
+				spineGeo.computeBoundingSphere();
+				camera.position.z = fitDistance(camera.aspect, orientation, fold);
 				renderer.render(scene, camera);
 			},
 			dispose,

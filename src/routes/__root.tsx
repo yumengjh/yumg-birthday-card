@@ -9,7 +9,7 @@ export const Route = createRootRoute({
 				name: "viewport",
 				content: "width=device-width, initial-scale=1, viewport-fit=cover",
 			},
-			{ title: "A Little Wish · 生日快乐 | YUMG Paper Studio" },
+			{ title: "鱼梦纸间 · 生日快乐" },
 			{
 				name: "description",
 				content:

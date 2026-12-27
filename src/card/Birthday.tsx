@@ -1,7 +1,18 @@
-import { useEffect, useRef, useState } from "react";
-import { clamp, pose } from "./physics";
-import type { CardScene, State } from "./scene";
-
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+	axis,
+	clamp,
+	cssRotation,
+	distance,
+	dragRotation,
+	HOME,
+	multiply,
+	pose,
+	rotate,
+	slerp,
+	type State,
+} from "./physics";
+import type { CardScene } from "./scene";
 function Star() {
 	return (
 		<svg aria-hidden="true" viewBox="0 0 32 32" fill="none">
@@ -40,19 +51,104 @@ function Book({ shut }: { shut: boolean }) {
 		</svg>
 	);
 }
+function Reset() {
+	return (
+		<svg
+			aria-hidden="true"
+			viewBox="0 0 24 24"
+			fill="none"
+			stroke="currentColor"
+			strokeWidth="1.7"
+			strokeLinecap="round"
+			strokeLinejoin="round"
+		>
+			<path d="M3.5 9A9 9 0 1 1 4 16m-.5-12v5.5H9" />
+		</svg>
+	);
+}
+// Touch dragging can suppress the next compatibility click in mobile engines.
+// Accept a genuine short touch on release, while retaining native keyboard and
+// mouse activation and dropping a follow-up synthetic click (not double firing).
+function ActionButton({
+	className,
+	action,
+	pressed,
+	children,
+}: {
+	className: string;
+	action: () => void;
+	pressed?: boolean;
+	children: ReactNode;
+}) {
+	const start = useRef<{ id: number; x: number; y: number } | null>(null);
+	const lastTap = useRef(-Infinity);
+	return (
+		<button
+			type="button"
+			className={className}
+			aria-pressed={pressed}
+			onPointerDown={(e) => {
+				if (e.pointerType === "mouse") {
+					lastTap.current = -Infinity;
+					return;
+				}
+				if (e.isPrimary)
+					start.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+			}}
+			onPointerMove={(e) => {
+				const s = start.current;
+				if (
+					s?.id === e.pointerId &&
+					Math.hypot(e.clientX - s.x, e.clientY - s.y) > 10
+				)
+					start.current = null;
+			}}
+			onPointerCancel={() => {
+				start.current = null;
+			}}
+			onPointerUp={(e) => {
+				const s = start.current;
+				start.current = null;
+				if (s?.id !== e.pointerId) return;
+				const r = e.currentTarget.getBoundingClientRect();
+				if (
+					Math.hypot(e.clientX - s.x, e.clientY - s.y) > 10 ||
+					e.clientX < r.left ||
+					e.clientX > r.right ||
+					e.clientY < r.top ||
+					e.clientY > r.bottom
+				)
+					return;
+				lastTap.current = performance.now();
+				action();
+			}}
+			onClick={(e) => {
+				const recent = performance.now() - lastTap.current < 800;
+				const native = e.nativeEvent;
+				const touch = "pointerType" in native && native.pointerType === "touch";
+				if (recent && (e.detail > 0 || touch)) {
+					lastTap.current = -Infinity;
+					return;
+				}
+				action();
+			}}
+		>
+			{children}
+		</button>
+	);
+}
 export function Birthday() {
 	const host = useRef<HTMLDivElement>(null),
 		canvas = useRef<HTMLCanvasElement>(null);
 	const renderRef = useRef<(() => void) | null>(null),
-		target = useRef<State>({ x: 0, y: 0, fold: 0 });
+		target = useRef<State>({ orientation: HOME, fold: 0 });
 	const [closed, setClosed] = useState(false),
 		[ready, setReady] = useState(false);
 	const drag = useRef<{
 		id: number;
 		x: number;
 		y: number;
-		ox: number;
-		oy: number;
+		scale: number;
 	} | null>(null);
 	const wake = () => renderRef.current?.();
 	function changeFold() {
@@ -62,8 +158,7 @@ export function Birthday() {
 		wake();
 	}
 	function reset() {
-		target.current.x = 0;
-		target.current.y = 0;
+		target.current.orientation = HOME;
 		wake();
 	}
 	useEffect(() => {
@@ -79,29 +174,46 @@ export function Birthday() {
 		function draw(now: number) {
 			if (dead || !node) return;
 			frame = 0;
-			const dt = clamp((now - (last || now - 16)) / 1000, 1 / 120, 0.4);
+			const dt = clamp((now - (last || now - 16)) / 1000, 1 / 120, 0.35);
 			last = now;
-			const rate = motion.matches ? 1 : 1 - Math.exp(-dt * 10);
-			let moving = false;
-			for (const k of ["x", "y", "fold"] as const) {
-				const delta = target.current[k] - current[k];
-				if (Math.abs(delta) > 0.0006) {
-					current[k] += delta * rate;
-					moving = true;
-				} else current[k] = target.current[k];
-			}
-			const p = pose(current.fold);
-			const style = node.style;
-			style.setProperty("--ry", current.x - 0.07 + "rad");
-			style.setProperty("--rx", 0.105 + current.y + "rad");
+			const rate = motion.matches ? 1 : 1 - Math.exp(-dt * 14),
+				angle = distance(current.orientation, target.current.orientation),
+				foldDelta = target.current.fold - current.fold;
+			const moving = angle > 0.0008 || Math.abs(foldDelta) > 0.0004;
+			current.orientation =
+				angle > 0.0008
+					? slerp(current.orientation, target.current.orientation, rate)
+					: target.current.orientation;
+			current.fold =
+				Math.abs(foldDelta) > 0.0004
+					? current.fold + foldDelta * rate
+					: target.current.fold;
+			const p = pose(current.fold),
+				normal = rotate(current.orientation, [0, 0, 1]),
+				up = rotate(current.orientation, [0, 1, 0]),
+				style = node.style;
+			node.dataset.facing =
+				normal[2] < -0.15 ? "back" : normal[2] > 0.15 ? "front" : "edge";
+			node.dataset.normal = normal.map((v) => v.toFixed(4)).join(",");
+			node.dataset.up = up.map((v) => v.toFixed(4)).join(",");
+			node.dataset.pose = current.orientation
+				.map((v) => v.toFixed(5))
+				.join(",");
+			style.setProperty("--orient", cssRotation(current.orientation));
 			style.setProperty("--la", p.left + "rad");
 			style.setProperty("--ra", p.right + "rad");
-			style.setProperty("--cx", p.center / 2.06 + "");
+			style.setProperty("--cx", String(p.center / 2.06));
+			style.setProperty("--lift", String(p.lift / 2.06));
+			style.setProperty("--shine", 50 + normal[0] * 42 + "%");
 			style.setProperty(
-				"--shine",
-				45 + Math.sin(current.x * 3 + current.fold) * 37 + "%",
+				"--shadow-scale",
+				String((1 - 0.41 * current.fold) * (0.34 + 0.66 * Math.abs(normal[2]))),
 			);
-			style.setProperty("--shadow-scale", String(1 - 0.45 * current.fold));
+			style.setProperty("--shadow-offset", normal[0] * 6 + "%");
+			style.setProperty(
+				"--shadow-opacity",
+				String(0.34 + 0.24 * Math.abs(up[1])),
+			);
 			scene?.draw(current);
 			if (moving) frame = requestAnimationFrame(draw);
 			else last = 0;
@@ -112,13 +224,13 @@ export function Birthday() {
 		renderRef.current = schedule;
 		const obs = new ResizeObserver(schedule);
 		obs.observe(node);
-		const restore = () => {
+		const lost = () => {
 			scene?.dispose();
 			scene = undefined;
 			setReady(false);
 			schedule();
 		};
-		el.addEventListener("webglcontextlost", restore);
+		el.addEventListener("webglcontextlost", lost);
 		import("./scene")
 			.then((m) => (dead ? undefined : m.mountScene(el, () => dead)))
 			.then((s) => {
@@ -143,7 +255,7 @@ export function Birthday() {
 			dead = true;
 			renderRef.current = null;
 			obs.disconnect();
-			el.removeEventListener("webglcontextlost", restore);
+			el.removeEventListener("webglcontextlost", lost);
 			cancelAnimationFrame(frame);
 			scene?.dispose();
 		};
@@ -154,11 +266,11 @@ export function Birthday() {
 				<div className="imprint">
 					<Star />
 					<span>
-						YUMG <i>Paper Studio</i>
+						鱼梦 <i>纸间</i>
 					</span>
 				</div>
 				<span className="edition">
-					PAPER OBJECT <b>001</b>
+					手作贺卡 <b>· 001</b>
 				</span>
 			</header>
 			<div className="gallery">
@@ -169,7 +281,7 @@ export function Birthday() {
 					data-fold={closed ? "closed" : "open"}
 					tabIndex={0}
 					role="group"
-					aria-label="生日贺卡。使用方向键旋转，回车开合，Esc 回正。"
+					aria-label="生日贺卡。拖动可自由翻面。方向键转动，回车开合，Esc 回正。"
 					onPointerDown={(e) => {
 						if (e.button !== 0 || drag.current) return;
 						e.currentTarget.setPointerCapture(e.pointerId);
@@ -177,38 +289,46 @@ export function Birthday() {
 							id: e.pointerId,
 							x: e.clientX,
 							y: e.clientY,
-							ox: target.current.x,
-							oy: target.current.y,
+							scale:
+								(Math.PI * 2) /
+								Math.max(
+									270,
+									Math.min(
+										600,
+										Math.min(
+											e.currentTarget.clientWidth,
+											e.currentTarget.clientHeight,
+										) * 1.35,
+									),
+								),
 						};
 						e.currentTarget.dataset.dragging = "true";
 					}}
 					onPointerMove={(e) => {
 						const d = drag.current;
-						if (d && d.id === e.pointerId) {
-							target.current.x = clamp(
-								d.ox + (e.clientX - d.x) * 0.005,
-								-1.12,
-								1.12,
-							);
-							target.current.y = clamp(
-								d.oy + (e.clientY - d.y) * 0.003,
-								-0.48,
-								0.48,
-							);
-							wake();
-						} else if (!d && e.pointerType === "mouse" && e.buttons === 0) {
-							const r = e.currentTarget.getBoundingClientRect();
-							target.current.x = clamp(
-								((e.clientX - r.left) / r.width - 0.5) * 0.43,
-								-0.22,
-								0.22,
-							);
-							target.current.y = clamp(
-								-((e.clientY - r.top) / r.height - 0.5) * 0.21,
-								-0.11,
-								0.11,
-							);
-							wake();
+						if (d?.id !== e.pointerId) return;
+						target.current.orientation = dragRotation(
+							target.current.orientation,
+							e.clientX - d.x,
+							e.clientY - d.y,
+							d.scale,
+						);
+						d.x = e.clientX;
+						d.y = e.clientY;
+						wake();
+					}}
+					onPointerUp={(e) => {
+						if (drag.current?.id === e.pointerId) {
+							drag.current = null;
+							delete e.currentTarget.dataset.dragging;
+							if (e.currentTarget.hasPointerCapture(e.pointerId))
+								e.currentTarget.releasePointerCapture(e.pointerId);
+						}
+					}}
+					onPointerCancel={(e) => {
+						if (drag.current?.id === e.pointerId) {
+							drag.current = null;
+							delete e.currentTarget.dataset.dragging;
 						}
 					}}
 					onLostPointerCapture={(e) => {
@@ -218,13 +338,20 @@ export function Birthday() {
 						}
 					}}
 					onKeyDown={(e) => {
-						const t = target.current;
-						if (e.key === "ArrowLeft") t.x = clamp(t.x - 0.18, -1.12, 1.12);
+						const t = target.current,
+							step = Math.PI / 12;
+						if (e.key === "ArrowLeft")
+							t.orientation = e.shiftKey
+								? multiply(axis(0, 0, 1, step), t.orientation)
+								: dragRotation(t.orientation, -1, 0, step);
 						else if (e.key === "ArrowRight")
-							t.x = clamp(t.x + 0.18, -1.12, 1.12);
-						else if (e.key === "ArrowUp") t.y = clamp(t.y - 0.13, -0.48, 0.48);
+							t.orientation = e.shiftKey
+								? multiply(axis(0, 0, 1, -step), t.orientation)
+								: dragRotation(t.orientation, 1, 0, step);
+						else if (e.key === "ArrowUp")
+							t.orientation = dragRotation(t.orientation, 0, -1, step);
 						else if (e.key === "ArrowDown")
-							t.y = clamp(t.y + 0.13, -0.48, 0.48);
+							t.orientation = dragRotation(t.orientation, 0, 1, step);
 						else if (e.key === "Enter" || e.key === " ") {
 							changeFold();
 						} else if (e.key === "Escape") {
@@ -240,14 +367,16 @@ export function Birthday() {
 						aria-hidden="true"
 						style={ready ? { visibility: "hidden" } : {}}
 					>
-						<div className="rig">
-							<div className="leaf left">
-								<i className="front" />
-								<i className="back" />
-							</div>
-							<div className="leaf right">
-								<i className="front" />
-								<i className="back" />
+						<div className="spin">
+							<div className="rig">
+								<div className="leaf left">
+									<i className="front" />
+									<i className="back" />
+								</div>
+								<div className="leaf right">
+									<i className="front" />
+									<i className="back" />
+								</div>
 							</div>
 						</div>
 					</div>
@@ -258,26 +387,33 @@ export function Birthday() {
 					/>
 				</div>
 				<section className="caption">
-					<p className="eyebrow">
-						<span /> BIRTHDAY EDITION <span />
-					</p>
+					<div className="eyebrow">
+						<span /> 生 日 纪 念 <span />
+					</div>
 					<h1>
-						A little wish<span>.</span>
+						把心愿，交给今天<span>。</span>
 					</h1>
-					<p className="dedication">生日快乐，愿好事与你不期而遇。</p>
-					<button type="button" onClick={changeFold} aria-pressed={closed}>
-						<Book shut={closed} />
-						{closed ? "打开贺卡" : "合上贺卡"}
-						<span aria-hidden="true">↗</span>
-					</button>
+					<p className="dedication">岁岁欢愉，万事胜意。</p>
+					<div className="actions">
+						<ActionButton
+							className="primary"
+							action={changeFold}
+							pressed={closed}
+						>
+							<Book shut={closed} />
+							{closed ? "展开贺卡" : "合上贺卡"}
+						</ActionButton>
+						<ActionButton className="secondary" action={reset}>
+							<Reset />
+							回正
+						</ActionButton>
+					</div>
 				</section>
 			</div>
 			<footer>
-				<span>
-					铜箔装帧 <em> / </em> COPPER FOIL
-				</span>
+				<span>手绘 · 棉纸 · 烫箔</span>
 				<span className="instruction">
-					拖动贺卡，看看光落在哪里 <i>↔</i>
+					拖动贺卡，可任意转动 <i>↔</i>
 				</span>
 			</footer>
 		</main>
